@@ -164,6 +164,12 @@ def export_gguf(model, tokenizer, output_dir: Path):
         model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
         gguf_path = str(output_dir.parent / "hancock-v3-Q4_K_M.gguf")
         model.save_pretrained_gguf(gguf_path, tokenizer, quantization_method="q4_k_m")
+        if not Path(gguf_path).is_file():
+            exported = sorted(Path(gguf_path + "_gguf").glob("*.gguf"))
+            if not exported:
+                raise FileNotFoundError(f"No GGUF file found at {gguf_path} or {gguf_path}_gguf")
+            import shutil
+            shutil.copyfile(exported[0], gguf_path)
         size_mb = Path(gguf_path).stat().st_size / 1e6
         print(f"[v3] ✅ GGUF saved → {gguf_path} ({size_mb:.0f} MB)")
         return gguf_path
@@ -245,16 +251,17 @@ def main():
 
     # ── Training ──────────────────────────────────────────────
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    training_args = TrainingArguments(
+    import dataclasses
+    from trl import SFTTrainer as _SFTTrainer
+
+    training_kwargs = dict(
         output_dir=str(OUTPUT_DIR),
         max_steps=args.steps,
         per_device_train_batch_size=lora["batch"],
         gradient_accumulation_steps=lora["grad_accum"],
-        warmup_ratio=0.05,
         learning_rate=2e-4,
         fp16=True,
         logging_steps=10,
-        evaluation_strategy="steps",
         eval_steps=50,
         save_strategy="steps",
         save_steps=100,
@@ -267,16 +274,45 @@ def main():
         report_to="none",
         run_name="hancock-v3",
     )
-    trainer = SFTTrainer(
-        model=model,
-        tokenizer=tokenizer,
-        train_dataset=split["train"],
-        eval_dataset=split["test"],
-        dataset_text_field="text",
-        max_seq_length=MAX_SEQ_LEN,
-        args=training_args,
-        callbacks=[EarlyStoppingCallback(early_stopping_patience=5)],
-    )
+    arg_fields = {f.name for f in dataclasses.fields(TrainingArguments)}
+    eval_key = "eval_strategy" if "eval_strategy" in arg_fields else "evaluation_strategy"
+    training_kwargs[eval_key] = "steps"
+    if "warmup_ratio" in arg_fields:
+        training_kwargs["warmup_ratio"] = 0.05
+    else:
+        training_kwargs["warmup_steps"] = 0.05
+
+    import trl
+    from importlib.metadata import version as _package_version
+    from packaging.version import Version as _Version
+
+    if _Version(_package_version("trl")) >= _Version("0.20.0"):
+        training_args = trl.SFTConfig(
+            **training_kwargs,
+            dataset_text_field="text",
+            max_length=MAX_SEQ_LEN,
+        )
+        trainer = _SFTTrainer(
+            model=model,
+            processing_class=tokenizer,
+            train_dataset=split["train"],
+            eval_dataset=split["test"],
+            args=training_args,
+            callbacks=[EarlyStoppingCallback(early_stopping_patience=5)],
+        )
+    else:
+        training_args = TrainingArguments(**training_kwargs)
+        tokenizer_key = "processing_class" if _Version(_package_version("trl")) >= _Version("0.12.0") else "tokenizer"
+        trainer = _SFTTrainer(
+            model=model,
+            **{tokenizer_key: tokenizer},
+            train_dataset=split["train"],
+            eval_dataset=split["test"],
+            dataset_text_field="text",
+            max_seq_length=MAX_SEQ_LEN,
+            args=training_args,
+            callbacks=[EarlyStoppingCallback(early_stopping_patience=5)],
+        )
 
     eff_batch = lora["batch"] * lora["grad_accum"]
     print(f"\n[v3] 🚀 Training — {args.steps} steps | LoRA r={lora['r']} | effective batch={eff_batch}")
